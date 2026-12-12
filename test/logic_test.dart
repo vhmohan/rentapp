@@ -26,6 +26,37 @@ void main() {
     expect(monthsBetween(DateTime(2026, 3, 1), DateTime(2026, 2, 1)), isEmpty);
   });
 
+  test('rent increase: 5% every 11 months', () {
+    int r(int y, int m) => rentForMonth(
+        baseRent: 15000,
+        start: DateTime(2026, 1, 1),
+        year: y,
+        month: m,
+        everyMonths: 11,
+        percent: 5);
+    expect(r(2026, 1), 15000);
+    expect(r(2026, 11), 15000); // 10 months after start
+    expect(r(2026, 12), 15750); // 11 months after start
+    expect(r(2027, 10), 15750);
+    expect(r(2027, 11), 16538); // second increase, on top of the new rent
+    expect(
+        rentForMonth(
+            baseRent: 15000,
+            start: DateTime(2026, 1, 1),
+            year: 2030,
+            month: 1,
+            everyMonths: 0,
+            percent: 5),
+        15000);
+  });
+
+  test('next increase month', () {
+    expect(nextIncreaseMonth(DateTime(2026, 1, 1), DateTime(2026, 5, 10), 11),
+        DateTime(2026, 12, 1));
+    expect(nextIncreaseMonth(DateTime(2026, 1, 1), DateTime(2026, 12, 1), 11),
+        DateTime(2027, 11, 1));
+  });
+
   test('late fee', () {
     final due = DateTime(2026, 3, 5);
     expect(
