@@ -35,9 +35,17 @@ class AppDb {
   Future<void> _open() async {
     _db = await openDatabase(
       p.join(docsPath, dbName),
-      version: 1,
+      version: 2,
       onConfigure: (d) async => d.execute('PRAGMA foreign_keys = ON'),
       onCreate: _create,
+      onUpgrade: (d, from, to) async {
+        if (from < 2) {
+          await d.execute(
+              'ALTER TABLE tenants ADD COLUMN escalation_months INTEGER NOT NULL DEFAULT 0');
+          await d.execute(
+              'ALTER TABLE tenants ADD COLUMN escalation_percent REAL NOT NULL DEFAULT 0');
+        }
+      },
     );
   }
 
@@ -62,6 +70,8 @@ class AppDb {
       late_fee_type TEXT NOT NULL DEFAULT 'none',
       late_fee_value INTEGER NOT NULL DEFAULT 0,
       grace_days INTEGER NOT NULL DEFAULT 0,
+      escalation_months INTEGER NOT NULL DEFAULT 0,
+      escalation_percent REAL NOT NULL DEFAULT 0,
       lease_end_date TEXT,
       is_archived INTEGER NOT NULL DEFAULT 0,
       archived_on TEXT)''');
@@ -207,7 +217,13 @@ class AppDb {
         await db.update(
             'rent_entries',
             {
-              'amount_due': v['monthly_rent'],
+              'amount_due': rentForMonth(
+                  baseRent: v['monthly_rent'] as int,
+                  start: DateTime.parse(v['rent_start_date'] as String),
+                  year: r['year'] as int,
+                  month: r['month'] as int,
+                  everyMonths: (v['escalation_months'] as int?) ?? 0,
+                  percent: ((v['escalation_percent'] as num?) ?? 0).toDouble()),
               'due_date': ymd(dueDateFor(
                   r['year'] as int, r['month'] as int, v['due_day'] as int)),
             },
@@ -266,7 +282,13 @@ class AppDb {
               'tenant_id': t['id'],
               'year': ym[0],
               'month': ym[1],
-              'amount_due': t['monthly_rent'],
+              'amount_due': rentForMonth(
+                  baseRent: t['monthly_rent'] as int,
+                  start: start,
+                  year: ym[0],
+                  month: ym[1],
+                  everyMonths: (t['escalation_months'] as int?) ?? 0,
+                  percent: ((t['escalation_percent'] as num?) ?? 0).toDouble()),
               'due_date': ymd(dueDateFor(ym[0], ym[1], t['due_day'] as int)),
             },
             conflictAlgorithm: ConflictAlgorithm.ignore);
