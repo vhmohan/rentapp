@@ -5,6 +5,40 @@ import '../logic.dart';
 import '../util.dart';
 import 'tenant_form.dart';
 
+int _esc(Rec t) => (t['escalation_months'] as int?) ?? 0;
+double _pct(Rec t) => ((t['escalation_percent'] as num?) ?? 0).toDouble();
+
+/// The tenant's rent in a given month, including automatic increases.
+int rentInMonth(Rec t, int year, int month) => rentForMonth(
+    baseRent: t['monthly_rent'] as int,
+    start: parseYmd(t['rent_start_date'] as String),
+    year: year,
+    month: month,
+    everyMonths: _esc(t),
+    percent: _pct(t));
+
+int currentRent(Rec t) {
+  final n = DateTime.now();
+  return rentInMonth(t, n.year, n.month);
+}
+
+/// "5% every 11 months", or null when the tenant has no automatic increase.
+String? rentIncreaseRule(Rec t) {
+  if (_esc(t) <= 0 || _pct(t) <= 0) return null;
+  final p = _pct(t);
+  final ps = p == p.roundToDouble() ? p.toStringAsFixed(0) : '$p';
+  return '$ps% every ${_esc(t)} month${_esc(t) == 1 ? '' : 's'}';
+}
+
+/// "Next increase: Dec 2026 → ₹15,750", or null when there is no increase rule.
+String? rentIncreaseNext(Rec t) {
+  if (rentIncreaseRule(t) == null) return null;
+  final next = nextIncreaseMonth(
+      parseYmd(t['rent_start_date'] as String), today(), _esc(t));
+  return 'Next increase: ${monthNames[next.month - 1]} ${next.year} → '
+      '${fmtMoney(rentInMonth(t, next.year, next.month))}';
+}
+
 /// One tenant: rent month-by-month, ID documents, details.
 class TenantScreen extends StatefulWidget {
   final int tenantId;
@@ -141,17 +175,29 @@ class _TenantScreenState extends State<TenantScreen> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('${t['house_name']} · ${t['floor_label']}'),
             const SizedBox(height: 6),
-            Text('Rent ${fmtMoney(t['monthly_rent'] as int)} / month · due by day ${t['due_day']}',
+            Text('Rent ${fmtMoney(currentRent(t))} / month · due by day ${t['due_day']}',
                 style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             const SizedBox(height: 6),
             Text('Advance held: ${fmtMoney(t['advance_amount'] as int)}'),
+            if (rentIncreaseRule(t) != null)
+              Text('Rent increase: ${rentIncreaseRule(t)}. ${rentIncreaseNext(t)}'),
             Text('Total received: ${fmtMoney(received)}   ·   Pending: ${fmtMoney(pending)}'),
           ]),
         ),
       ),
       if (_ledger.isEmpty) emptyState('No rent rows yet.'),
-      for (final e in _ledger)
-        RentCard(key: ValueKey(e['id']), entry: e, onChanged: _load),
+      for (var i = 0; i < _ledger.length; i++)
+        RentCard(
+          key: ValueKey(_ledger[i]['id']),
+          entry: _ledger[i],
+          onChanged: _load,
+          // The list is newest first, so the next item is the previous month.
+          increasedFrom: i + 1 < _ledger.length &&
+                  (_ledger[i + 1]['amount_due'] as int) <
+                      (_ledger[i]['amount_due'] as int)
+              ? _ledger[i + 1]['amount_due'] as int
+              : null,
+        ),
     ]);
   }
 
@@ -222,7 +268,10 @@ class _TenantScreenState extends State<TenantScreen> {
       row('House / floor', '${t['house_name']} · ${t['floor_label']}'),
       row('Move-in date', fmtDate(t['move_in_date'] as String)),
       row('Rent tracked from', fmtDate(t['rent_start_date'] as String)),
-      row('Monthly rent', fmtMoney(t['monthly_rent'] as int)),
+      row('Rent this month', fmtMoney(currentRent(t))),
+      row('Starting rent (on the tracking start date)', fmtMoney(t['monthly_rent'] as int)),
+      row('Automatic rent increase', rentIncreaseRule(t) ?? ''),
+      if (rentIncreaseNext(t) != null) row('Next increase', rentIncreaseNext(t)!),
       row('Advance / deposit', fmtMoney(t['advance_amount'] as int)),
       row('Last day to pay', 'Day ${t['due_day']} of every month'),
       row('Late fee', '$fee · grace ${t['grace_days']} days'),
@@ -239,7 +288,12 @@ class _TenantScreenState extends State<TenantScreen> {
 class RentCard extends StatelessWidget {
   final Rec entry;
   final VoidCallback onChanged;
-  const RentCard({super.key, required this.entry, required this.onChanged});
+  final int? increasedFrom;
+  const RentCard(
+      {super.key,
+      required this.entry,
+      required this.onChanged,
+      this.increasedFrom});
 
   int get _due => entry['amount_due'] as int;
   int get _rec => entry['amount_received'] as int;
@@ -341,6 +395,9 @@ class RentCard extends StatelessWidget {
                   style: const TextStyle(color: Colors.black54)),
             ),
           ),
+          if (increasedFrom != null)
+            Text('Rent increased from ${fmtMoney(increasedFrom!)}',
+                style: TextStyle(color: Colors.orange.shade800)),
           Text(st.text,
               style: TextStyle(color: st.color, fontSize: 16, fontWeight: FontWeight.w600)),
           if (_rec > 0)
