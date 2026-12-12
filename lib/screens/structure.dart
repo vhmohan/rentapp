@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../db.dart';
@@ -53,13 +55,14 @@ class _HousesTabState extends State<HousesTab> {
   @override
   Widget build(BuildContext context) {
     final rows = _rows;
-    return Scaffold(
-      body: rows == null
+    // A Stack (not a nested Scaffold) so the button sits above the translucent tab bar.
+    return Stack(fit: StackFit.expand, children: [
+      rows == null
           ? const Center(child: CircularProgressIndicator())
           : rows.isEmpty
               ? emptyState('No houses yet.\nTap "Add house" to begin.')
               : ListView.builder(
-                  padding: const EdgeInsets.only(bottom: 90),
+                  padding: const EdgeInsets.only(bottom: 190),
                   itemCount: rows.length,
                   itemBuilder: (_, i) {
                     final h = rows[i];
@@ -89,12 +92,19 @@ class _HousesTabState extends State<HousesTab> {
                     );
                   },
                 ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _edit,
-        icon: const Icon(Icons.add),
-        label: const Text('Add house'),
+      Positioned(
+        right: 16,
+        // Clear of the tab bar (about 80 tall) plus the phone's bottom safe area.
+        bottom: math.max(MediaQuery.paddingOf(context).bottom + 16,
+            MediaQuery.viewPaddingOf(context).bottom + 96),
+        child: FloatingActionButton.extended(
+          heroTag: null,
+          onPressed: _edit,
+          icon: const Icon(Icons.add),
+          label: const Text('Add house'),
+        ),
       ),
-    );
+    ]);
   }
 }
 
@@ -245,7 +255,7 @@ class _FloorScreenState extends State<FloorScreen> {
         leading: CircleAvatar(child: Text((t['name'] as String)[0].toUpperCase())),
         title: Text(t['name'] as String,
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-        subtitle: Text('Rent ${fmtMoney(t['monthly_rent'] as int)} · due by day ${t['due_day']}'),
+        subtitle: Text('Rent ${fmtMoney(currentRent(t))} · due by day ${t['due_day']}'),
         trailing: Text(text, style: TextStyle(color: color, fontWeight: FontWeight.bold)),
         onTap: () async {
           await go(context, TenantScreen(tenantId: t['id'] as int));
