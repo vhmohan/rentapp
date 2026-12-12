@@ -23,6 +23,14 @@ class _TenantFormScreenState extends State<TenantFormScreen> {
       TextEditingController(text: (_t?['late_fee_value'] ?? 0).toString());
   late final _grace =
       TextEditingController(text: (_t?['grace_days'] ?? 0).toString());
+  late final _escMonths = TextEditingController(
+      text: ((_t?['escalation_months'] as int?) ?? 0) == 0
+          ? ''
+          : '${_t!['escalation_months']}');
+  late final _escPercent = TextEditingController(
+      text: ((_t?['escalation_percent'] as num?) ?? 0) == 0
+          ? ''
+          : '${_t!['escalation_percent']}'.replaceAll(RegExp(r'\.0$'), ''));
   late DateTime _moveIn = _t == null
       ? today()
       : parseYmd(_t!['move_in_date'] as String);
@@ -55,6 +63,9 @@ class _TenantFormScreenState extends State<TenantFormScreen> {
       'late_fee_type': _feeType,
       'late_fee_value': _feeType == 'none' ? 0 : (parseInt(_feeValue.text) ?? 0),
       'grace_days': parseInt(_grace.text) ?? 0,
+      'escalation_months': parseInt(_escMonths.text) ?? 0,
+      'escalation_percent':
+          double.tryParse(_escPercent.text.replaceAll(',', '.').trim()) ?? 0.0,
       'lease_end_date': _leaseEnd == null ? null : ymd(_leaseEnd!),
     };
     if (_t == null) v['floor_id'] = widget.floorId;
@@ -142,6 +153,35 @@ class _TenantFormScreenState extends State<TenantFormScreen> {
           gap,
           _dateTile('Lease end date (optional)', _leaseEnd, (d) => _leaseEnd = d,
               clearable: true),
+          const Divider(height: 32),
+          const Text('Automatic rent increase (optional)',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          const Text(
+              'Example: every 11 months, 5%. The rent above is the rent on the "Start tracking rent from" date. '
+              'Each increase is added on top of the current rent, and new months pick it up automatically.',
+              style: TextStyle(color: Colors.grey)),
+          gap,
+          TextFormField(
+              controller: _escMonths,
+              decoration: const InputDecoration(
+                  labelText: 'Rent goes up every ___ months (leave empty for never)'),
+              keyboardType: TextInputType.number,
+              validator: _num),
+          gap,
+          TextFormField(
+              controller: _escPercent,
+              decoration: const InputDecoration(
+                  labelText: 'Increase by ___ %', suffixText: '%'),
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              validator: (v) {
+                final m = parseInt(_escMonths.text) ?? 0;
+                final text = (v ?? '').replaceAll(',', '.').trim();
+                final p = double.tryParse(text);
+                if (text.isNotEmpty && p == null) return 'Numbers only';
+                if (m > 0 && (p == null || p <= 0)) return 'Enter the % increase';
+                return null;
+              }),
           const Divider(height: 32),
           const Text('Late fee (optional)',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
