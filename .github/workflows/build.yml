@@ -1,0 +1,95 @@
+name: Build iOS IPA and Android APK
+
+# Run it by hand: GitHub repo -> Actions -> "Build iOS IPA and Android APK" -> Run workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # lets the workflow publish a Release holding the files
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # The repo only holds lib/ + pubspec.yaml, so generate the android/ folder here.
+      - name: Generate Android project
+        run: flutter create . --project-name rent_tracker --platforms=android
+
+      - name: Add permissions / biometric support
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n    <application#' "$MANIFEST"
+          ACT=$(find android/app/src/main -name 'MainActivity.*' | head -n 1)
+          sed -i 's/FlutterActivity/FlutterFragmentActivity/g' "$ACT"
+
+      - run: flutter pub get
+      - run: flutter test
+      - run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RentTracker-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # Generate the ios/ folder here (no Mac needed on your side).
+      - name: Generate iOS project
+        run: flutter create . --project-name rent_tracker --platforms=ios
+
+      - name: Add camera / photo / Face ID permission texts
+        run: |
+          PLIST=ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string Take photos of payment proofs and ID documents." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string Pick payment screenshots and ID photos." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSFaceIDUsageDescription string Unlock Rent Tracker." "$PLIST"
+
+      - run: flutter pub get
+      - run: flutter test
+
+      # Unsigned build: no Apple developer account or certificates needed.
+      - run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/Runner.app
+          zip -qr RentTracker.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RentTracker-ios-ipa
+          path: RentTracker.ipa
+
+  release:
+    needs: [android, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0-${{ github.run_number }}
+          name: Rent Tracker build ${{ github.run_number }}
+          files: |
+            out/RentTracker.ipa
+            out/app-release.apk
