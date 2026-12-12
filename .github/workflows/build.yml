@@ -39,7 +39,15 @@ jobs:
       - run: flutter pub get
       - name: Create app icon (the build still works if this fails)
         continue-on-error: true
-        run: dart run flutter_launcher_icons
+        run: |
+          ICON=assets/icon/icon.png
+          TOOL=$(command -v magick || command -v convert)
+          for spec in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${spec%%:*}; s=${spec##*:}
+            mkdir -p android/app/src/main/res/mipmap-$d
+            "$TOOL" "$ICON" -resize ${s}x${s} android/app/src/main/res/mipmap-$d/ic_launcher.png
+          done
+          ls -l android/app/src/main/res/mipmap-*/ic_launcher.png
       - run: flutter test
       # Some plugins are compiled against an older Android version than the
       # libraries they depend on need. Force every module to compile against 36+.
@@ -100,7 +108,17 @@ jobs:
       - run: flutter pub get
       - name: Create app icon (the build still works if this fails)
         continue-on-error: true
-        run: dart run flutter_launcher_icons
+        run: |
+          # iPhone icons must not have transparency: round-trip through JPEG to flatten.
+          sips -s format jpeg assets/icon/icon.png --out "$RUNNER_TEMP/icon.jpg"
+          sips -s format png "$RUNNER_TEMP/icon.jpg" --out "$RUNNER_TEMP/icon_flat.png"
+          SET=ios/Runner/Assets.xcassets/AppIcon.appiconset
+          # Replace every icon size the project already has with our logo at that size.
+          for f in "$SET"/*.png; do
+            w=$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')
+            sips -z "$w" "$w" "$RUNNER_TEMP/icon_flat.png" --out "$f"
+          done
+          ls -l "$SET"
       - run: flutter test
 
       # Unsigned build: no Apple developer account or certificates needed.
