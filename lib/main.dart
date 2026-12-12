@@ -24,6 +24,7 @@ class _RentAppState extends State<RentApp> with WidgetsBindingObserver {
   late bool _locked = widget.startLocked;
   DateTime? _pausedAt;
   int _refresh = 0;
+  final _navKey = GlobalKey<NavigatorState>();
 
   @override
   void initState() {
@@ -49,6 +50,8 @@ class _RentAppState extends State<RentApp> with WidgetsBindingObserver {
       // Lock again if the app was in the background for over a minute
       // (a shorter gap covers the camera / gallery / share sheet).
       if (away.inSeconds > 60 && await LockService.I.enabled) {
+        // Close any open tenant / ID-photo screens so they are not left visible.
+        _navKey.currentState?.popUntil((r) => r.isFirst);
         setState(() => _locked = true);
       }
       await AppDb.I.generateRent();
@@ -59,6 +62,7 @@ class _RentAppState extends State<RentApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navKey,
       title: 'Rent Tracker',
       debugShowCheckedModeBanner: false,
       theme: buildTheme(),
