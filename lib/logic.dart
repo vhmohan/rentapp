@@ -38,6 +38,35 @@ List<List<int>> monthsBetween(DateTime start, DateTime now) {
   return out;
 }
 
+/// Rent for a given month when the rent goes up automatically, e.g. 5% every
+/// 11 months. [baseRent] is the rent in the [start] month; each increase is
+/// applied on top of the previous (current) rent and rounded to whole rupees.
+int rentForMonth({
+  required int baseRent,
+  required DateTime start,
+  required int year,
+  required int month,
+  required int everyMonths,
+  required double percent,
+}) {
+  if (everyMonths <= 0 || percent <= 0) return baseRent;
+  final elapsed = (year - start.year) * 12 + (month - start.month);
+  if (elapsed < everyMonths) return baseRent;
+  final steps = elapsed ~/ everyMonths;
+  var r = baseRent;
+  for (var i = 0; i < steps; i++) {
+    r = (r * (100 + percent) / 100).round();
+  }
+  return r;
+}
+
+/// First day of the month when the next automatic increase applies.
+DateTime nextIncreaseMonth(DateTime start, DateTime now, int every) {
+  final elapsed = (now.year - start.year) * 12 + (now.month - start.month);
+  final steps = elapsed < 0 ? 0 : elapsed ~/ every;
+  return DateTime(start.year, start.month + (steps + 1) * every, 1);
+}
+
 /// Late fee for one rent row. [type] is 'none', 'flat' or 'per_day'.
 /// [refDate] is the payment date, or today if still unpaid.
 int lateFee({
