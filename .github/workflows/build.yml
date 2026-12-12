@@ -33,8 +33,13 @@ jobs:
           sed -i 's#<application#<uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n    <application#' "$MANIFEST"
           ACT=$(find android/app/src/main -name 'MainActivity.*' | head -n 1)
           sed -i 's/FlutterActivity/FlutterFragmentActivity/g' "$ACT"
+          # Show "Rent Tracker" under the icon instead of "rent_tracker".
+          sed -i 's/android:label="rent_tracker"/android:label="Rent Tracker"/' "$MANIFEST"
 
       - run: flutter pub get
+      - name: Create app icon (the build still works if this fails)
+        continue-on-error: true
+        run: dart run flutter_launcher_icons
       - run: flutter test
       # Some plugins are compiled against an older Android version than the
       # libraries they depend on need. Force every module to compile against 36+.
@@ -90,8 +95,12 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string Take photos of payment proofs and ID documents." "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string Pick payment screenshots and ID photos." "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :NSFaceIDUsageDescription string Unlock Rent Tracker." "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Rent Tracker" "$PLIST" || true
 
       - run: flutter pub get
+      - name: Create app icon (the build still works if this fails)
+        continue-on-error: true
+        run: dart run flutter_launcher_icons
       - run: flutter test
 
       # Unsigned build: no Apple developer account or certificates needed.
