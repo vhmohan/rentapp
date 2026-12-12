@@ -1,0 +1,464 @@
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+import 'package:intl/intl.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+
+import 'logic.dart';
+
+typedef Rec = Map<String, Object?>;
+
+String ymd(DateTime d) => DateFormat('yyyy-MM-dd').format(d);
+DateTime today() {
+  final n = DateTime.now();
+  return DateTime(n.year, n.month, n.day);
+}
+
+/// Local SQLite database. Everything lives on the phone. Photos are files in
+/// the app's private folder; the database stores only their relative path.
+class AppDb {
+  AppDb._();
+  static final AppDb I = AppDb._();
+
+  static const dbName = 'rent_tracker.db';
+  late String docsPath;
+  Database? _db;
+  Database get db => _db!;
+
+  Future<void> init() async {
+    docsPath = (await getApplicationDocumentsDirectory()).path;
+    await _open();
+  }
+
+  Future<void> _open() async {
+    _db = await openDatabase(
+      p.join(docsPath, dbName),
+      version: 1,
+      onConfigure: (d) async => d.execute('PRAGMA foreign_keys = ON'),
+      onCreate: _create,
+    );
+  }
+
+  Future<void> _create(Database d, int v) async {
+    await d.execute('''CREATE TABLE houses(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '')''');
+    await d.execute('''CREATE TABLE floors(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      house_id INTEGER NOT NULL REFERENCES houses(id) ON DELETE CASCADE,
+      label TEXT NOT NULL)''');
+    await d.execute('''CREATE TABLE tenants(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      floor_id INTEGER NOT NULL REFERENCES floors(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      move_in_date TEXT NOT NULL,
+      rent_start_date TEXT NOT NULL,
+      monthly_rent INTEGER NOT NULL,
+      advance_amount INTEGER NOT NULL DEFAULT 0,
+      due_day INTEGER NOT NULL DEFAULT 5,
+      late_fee_type TEXT NOT NULL DEFAULT 'none',
+      late_fee_value INTEGER NOT NULL DEFAULT 0,
+      grace_days INTEGER NOT NULL DEFAULT 0,
+      lease_end_date TEXT,
+      is_archived INTEGER NOT NULL DEFAULT 0,
+      archived_on TEXT)''');
+    await d.execute('''CREATE TABLE id_documents(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      label TEXT NOT NULL, file_path TEXT NOT NULL)''');
+    await d.execute('''CREATE TABLE rent_entries(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      year INTEGER NOT NULL, month INTEGER NOT NULL,
+      amount_due INTEGER NOT NULL,
+      due_date TEXT NOT NULL,
+      amount_received INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'unpaid',
+      payment_date TEXT,
+      proof_path TEXT,
+      notes TEXT NOT NULL DEFAULT '',
+      UNIQUE(tenant_id, year, month))''');
+    await d.execute('''CREATE TABLE expenses(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      house_id INTEGER NOT NULL REFERENCES houses(id) ON DELETE CASCADE,
+      date TEXT NOT NULL, category TEXT NOT NULL,
+      amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+      receipt_path TEXT)''');
+    // Reserved for a future Manager role: key 'role' = 'owner'.
+    await d.execute('''CREATE TABLE app_settings(
+      key TEXT PRIMARY KEY, value TEXT NOT NULL)''');
+    await d.insert('app_settings', {'key': 'role', 'value': 'owner'});
+  }
+
+  // ---------- photos ----------
+  File fileOf(String rel) => File(p.join(docsPath, rel));
+
+  Future<void> _deleteFiles(Iterable<Object?> rels) async {
+    for (final r in rels) {
+      if (r == null) continue;
+      try {
+        final f = fileOf(r as String);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> deletePhoto(String? rel) => _deleteFiles([rel]);
+
+  // ---------- houses ----------
+  Future<List<Rec>> houses() => db.rawQuery('''
+    SELECT h.*,
+      (SELECT COUNT(*) FROM floors f WHERE f.house_id=h.id) AS floor_count,
+      (SELECT COUNT(*) FROM tenants t JOIN floors f ON f.id=t.floor_id
+        WHERE f.house_id=h.id AND t.is_archived=0) AS tenant_count
+    FROM houses h ORDER BY h.name COLLATE NOCASE''');
+
+  Future<void> saveHouse(int? id, String name, String address) async {
+    final v = {'name': name, 'address': address};
+    if (id == null) {
+      await db.insert('houses', v);
+    } else {
+      await db.update('houses', v, where: 'id=?', whereArgs: [id]);
+    }
+  }
+
+  Future<void> deleteHouse(int id) async {
+    final floors = await db.query('floors', where: 'house_id=?', whereArgs: [id]);
+    for (final f in floors) {
+      await deleteFloor(f['id'] as int);
+    }
+    final ex = await db.query('expenses',
+        columns: ['receipt_path'], where: 'house_id=?', whereArgs: [id]);
+    await db.delete('houses', where: 'id=?', whereArgs: [id]);
+    await _deleteFiles(ex.map((e) => e['receipt_path']));
+  }
+
+  // ---------- floors ----------
+  Future<List<Rec>> floors(int houseId) => db.rawQuery('''
+    SELECT f.*,
+      (SELECT group_concat(t.name, ', ') FROM tenants t
+        WHERE t.floor_id=f.id AND t.is_archived=0) AS tenant_names
+    FROM floors f WHERE f.house_id=? ORDER BY f.id''', [houseId]);
+
+  Future<void> saveFloor(int? id, int houseId, String label) async {
+    if (id == null) {
+      await db.insert('floors', {'house_id': houseId, 'label': label});
+    } else {
+      await db.update('floors', {'label': label}, where: 'id=?', whereArgs: [id]);
+    }
+  }
+
+  Future<void> deleteFloor(int id) async {
+    final ts = await db.query('tenants', where: 'floor_id=?', whereArgs: [id]);
+    for (final t in ts) {
+      await deleteTenant(t['id'] as int);
+    }
+    await db.delete('floors', where: 'id=?', whereArgs: [id]);
+  }
+
+  // ---------- tenants ----------
+  Future<List<Rec>> tenants({int? floorId, bool archived = false, String? q}) {
+    final n = DateTime.now();
+    final where = <String>['t.is_archived=?'];
+    final args = <Object?>[n.year, n.month, archived ? 1 : 0];
+    if (floorId != null) {
+      where.add('t.floor_id=?');
+      args.add(floorId);
+    }
+    if (q != null && q.trim().isNotEmpty) {
+      where.add('(t.name LIKE ? OR h.name LIKE ? OR t.phone LIKE ?)');
+      final like = '%${q.trim()}%';
+      args.addAll([like, like, like]);
+    }
+    return db.rawQuery('''
+      SELECT t.*, f.label AS floor_label, h.name AS house_name, h.id AS house_id,
+        (SELECT status FROM rent_entries r
+          WHERE r.tenant_id=t.id AND r.year=? AND r.month=?) AS cur_status
+      FROM tenants t JOIN floors f ON f.id=t.floor_id JOIN houses h ON h.id=f.house_id
+      WHERE ${where.join(' AND ')}
+      ORDER BY t.name COLLATE NOCASE''', args);
+  }
+
+  Future<Rec> tenant(int id) async {
+    final r = await db.rawQuery('''
+      SELECT t.*, f.label AS floor_label, h.name AS house_name
+      FROM tenants t JOIN floors f ON f.id=t.floor_id JOIN houses h ON h.id=f.house_id
+      WHERE t.id=?''', [id]);
+    return r.first;
+  }
+
+  Future<int> saveTenant(int? id, Rec v) async {
+    int tid;
+    if (id == null) {
+      tid = await db.insert('tenants', v);
+    } else {
+      await db.update('tenants', v, where: 'id=?', whereArgs: [id]);
+      tid = id;
+      // Rent or due day changed: update this month's and future months' rows
+      // that have no payment yet. Past and paid months are never touched.
+      final n = DateTime.now();
+      final rows = await db.query('rent_entries',
+          where: 'tenant_id=? AND amount_received=0 AND (year>? OR (year=? AND month>=?))',
+          whereArgs: [tid, n.year, n.year, n.month]);
+      for (final r in rows) {
+        await db.update(
+            'rent_entries',
+            {
+              'amount_due': v['monthly_rent'],
+              'due_date': ymd(dueDateFor(
+                  r['year'] as int, r['month'] as int, v['due_day'] as int)),
+            },
+            where: 'id=?',
+            whereArgs: [r['id']]);
+      }
+    }
+    await generateRent();
+    return tid;
+  }
+
+  Future<void> setArchived(int id, bool archived) async {
+    if (archived) {
+      await db.update('tenants',
+          {'is_archived': 1, 'archived_on': ymd(today())},
+          where: 'id=?', whereArgs: [id]);
+    } else {
+      // Don't invent unpaid months for the time the tenant was archived.
+      final n = today();
+      await db.update(
+          'tenants',
+          {
+            'is_archived': 0,
+            'archived_on': null,
+            'rent_start_date': ymd(DateTime(n.year, n.month, 1)),
+          },
+          where: 'id=?',
+          whereArgs: [id]);
+      await generateRent();
+    }
+  }
+
+  Future<void> deleteTenant(int id) async {
+    final docs = await db.query('id_documents',
+        columns: ['file_path'], where: 'tenant_id=?', whereArgs: [id]);
+    final proofs = await db.query('rent_entries',
+        columns: ['proof_path'], where: 'tenant_id=?', whereArgs: [id]);
+    await db.delete('tenants', where: 'id=?', whereArgs: [id]);
+    await _deleteFiles(docs.map((e) => e['file_path']));
+    await _deleteFiles(proofs.map((e) => e['proof_path']));
+  }
+
+  // ---------- rent rows ----------
+  /// Creates any missing monthly rent rows for every ACTIVE tenant, from the
+  /// month rent tracking started up to the current month. Safe to run often.
+  Future<void> generateRent() async {
+    final ts = await db.query('tenants', where: 'is_archived=0');
+    final now = today();
+    final batch = db.batch();
+    for (final t in ts) {
+      final start = DateTime.parse(t['rent_start_date'] as String);
+      for (final ym in monthsBetween(start, now)) {
+        batch.insert(
+            'rent_entries',
+            {
+              'tenant_id': t['id'],
+              'year': ym[0],
+              'month': ym[1],
+              'amount_due': t['monthly_rent'],
+              'due_date': ymd(dueDateFor(ym[0], ym[1], t['due_day'] as int)),
+            },
+            conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<List<Rec>> ledger(int tenantId) => db.rawQuery('''
+    SELECT r.*, t.late_fee_type, t.late_fee_value, t.grace_days
+    FROM rent_entries r JOIN tenants t ON t.id=r.tenant_id
+    WHERE r.tenant_id=? ORDER BY r.year DESC, r.month DESC''', [tenantId]);
+
+  /// Sets the total received for a row. Payment date defaults to today the
+  /// first time money is recorded.
+  Future<void> setReceived(Rec entry, int amount, {String? paymentDate}) async {
+    final due = entry['amount_due'] as int;
+    final existing = entry['payment_date'] as String?;
+    await db.update(
+        'rent_entries',
+        {
+          'amount_received': amount,
+          'status': statusFor(due, amount),
+          'payment_date':
+              amount <= 0 ? null : (paymentDate ?? existing ?? ymd(today())),
+        },
+        where: 'id=?',
+        whereArgs: [entry['id']]);
+  }
+
+  Future<void> updateEntry(int id, Rec v) =>
+      db.update('rent_entries', v, where: 'id=?', whereArgs: [id]);
+
+  // ---------- ID documents ----------
+  Future<List<Rec>> idDocs(int tenantId) => db.query('id_documents',
+      where: 'tenant_id=?', whereArgs: [tenantId], orderBy: 'id');
+
+  Future<void> addIdDoc(int tenantId, String label, String path) => db
+      .insert('id_documents',
+          {'tenant_id': tenantId, 'label': label, 'file_path': path});
+
+  Future<void> deleteIdDoc(Rec d) async {
+    await db.delete('id_documents', where: 'id=?', whereArgs: [d['id']]);
+    await deletePhoto(d['file_path'] as String?);
+  }
+
+  // ---------- expenses ----------
+  Future<List<Rec>> expenses(int houseId) => db.query('expenses',
+      where: 'house_id=?', whereArgs: [houseId], orderBy: 'date DESC, id DESC');
+
+  Future<void> addExpense(Rec v) => db.insert('expenses', v);
+
+  Future<void> deleteExpense(Rec e) async {
+    await db.delete('expenses', where: 'id=?', whereArgs: [e['id']]);
+    await deletePhoto(e['receipt_path'] as String?);
+  }
+
+  // ---------- reports ----------
+  /// Money per floor. [month] null = the whole year.
+  Future<List<Rec>> floorIncome(int year, int? month) {
+    final t = ymd(today());
+    return db.rawQuery('''
+      SELECT f.id AS floor_id, f.label AS floor_label,
+        h.id AS house_id, h.name AS house_name,
+        COALESCE(SUM(r.amount_due),0) AS due,
+        COALESCE(SUM(r.amount_received),0) AS collected,
+        COALESCE(SUM(MAX(r.amount_due - r.amount_received, 0)),0) AS pending,
+        COALESCE(SUM(CASE WHEN r.due_date < ?
+          THEN MAX(r.amount_due - r.amount_received, 0) ELSE 0 END),0) AS overdue
+      FROM floors f JOIN houses h ON h.id=f.house_id
+      LEFT JOIN tenants t ON t.floor_id=f.id
+      LEFT JOIN rent_entries r ON r.tenant_id=t.id AND r.year=?
+        ${month == null ? '' : 'AND r.month=?'}
+      GROUP BY f.id ORDER BY h.name COLLATE NOCASE, f.id''',
+        [t, year, if (month != null) month]);
+  }
+
+  Future<Map<int, int>> expensesByHouse(int year, int? month) async {
+    final rows = await db.rawQuery('''
+      SELECT house_id, SUM(amount) AS total FROM expenses
+      WHERE strftime('%Y', date)=? ${month == null ? '' : "AND strftime('%m', date)=?"}
+      GROUP BY house_id''', [
+      '$year',
+      if (month != null) month.toString().padLeft(2, '0')
+    ]);
+    return {for (final r in rows) r['house_id'] as int: (r['total'] as int?) ?? 0};
+  }
+
+  Future<Rec> dashboard() async {
+    final n = DateTime.now();
+    final t = ymd(today());
+    final houses = Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM houses')) ??
+        0;
+    final tenants = Sqflite.firstIntValue(await db
+            .rawQuery('SELECT COUNT(*) FROM tenants WHERE is_archived=0')) ??
+        0;
+    final m = (await db.rawQuery('''
+      SELECT COALESCE(SUM(r.amount_due),0) AS due,
+             COALESCE(SUM(r.amount_received),0) AS collected
+      FROM rent_entries r JOIN tenants t ON t.id=r.tenant_id
+      WHERE t.is_archived=0 AND r.year=? AND r.month=?''', [n.year, n.month]))
+        .first;
+    final overdue = await overdueEntries();
+    return {
+      'houses': houses,
+      'tenants': tenants,
+      'due': m['due'],
+      'collected': m['collected'],
+      'overdue_count': overdue.length,
+      'today': t,
+    };
+  }
+
+  Future<List<Rec>> overdueEntries() => db.rawQuery('''
+    SELECT r.*, t.name AS tenant_name, t.id AS tid, f.label AS floor_label,
+           h.name AS house_name
+    FROM rent_entries r JOIN tenants t ON t.id=r.tenant_id
+      JOIN floors f ON f.id=t.floor_id JOIN houses h ON h.id=f.house_id
+    WHERE t.is_archived=0 AND r.amount_received < r.amount_due AND r.due_date < ?
+    ORDER BY r.due_date''', [ymd(today())]);
+
+  Future<List<Rec>> dueSoon(int days) {
+    final a = ymd(today());
+    final b = ymd(today().add(Duration(days: days)));
+    return db.rawQuery('''
+      SELECT r.*, t.name AS tenant_name, t.id AS tid, f.label AS floor_label,
+             h.name AS house_name
+      FROM rent_entries r JOIN tenants t ON t.id=r.tenant_id
+        JOIN floors f ON f.id=t.floor_id JOIN houses h ON h.id=f.house_id
+      WHERE t.is_archived=0 AND r.amount_received < r.amount_due
+        AND r.due_date >= ? AND r.due_date <= ?
+      ORDER BY r.due_date''', [a, b]);
+  }
+
+  // ---------- backup / restore (one zip file: database + photos) ----------
+  Future<File> createBackup() async {
+    await _db!.close();
+    _db = null;
+    try {
+      final archive = Archive();
+      final dbBytes = await File(p.join(docsPath, dbName)).readAsBytes();
+      archive.addFile(ArchiveFile(dbName, dbBytes.length, dbBytes));
+      final photos = Directory(p.join(docsPath, 'photos'));
+      if (await photos.exists()) {
+        await for (final e in photos.list(recursive: true)) {
+          if (e is File) {
+            final bytes = await e.readAsBytes();
+            final name = p.relative(e.path, from: docsPath).replaceAll('\\', '/');
+            archive.addFile(ArchiveFile(name, bytes.length, bytes));
+          }
+        }
+      }
+      final data = ZipEncoder().encode(archive);
+      final tmp = await getTemporaryDirectory();
+      final stamp = DateFormat('yyyyMMdd_HHmm').format(DateTime.now());
+      final out = File(p.join(tmp.path, 'RentTracker_backup_$stamp.zip'));
+      await out.writeAsBytes(data!);
+      return out;
+    } finally {
+      await _open();
+    }
+  }
+
+  /// Replaces ALL current data with the contents of the backup zip.
+  Future<void> restoreBackup(File zip) async {
+    final archive = ZipDecoder().decodeBytes(await zip.readAsBytes());
+    final hasDb = archive.files.any((f) => f.isFile && f.name == dbName);
+    if (!hasDb) {
+      throw const FormatException('This is not a Rent Tracker backup file.');
+    }
+    await _db!.close();
+    _db = null;
+    try {
+      final photos = Directory(p.join(docsPath, 'photos'));
+      if (await photos.exists()) await photos.delete(recursive: true);
+      for (final side in ['-wal', '-shm', '-journal']) {
+        final s = File(p.join(docsPath, '$dbName$side'));
+        if (await s.exists()) await s.delete();
+      }
+      for (final f in archive.files) {
+        if (!f.isFile) continue;
+        final ok = f.name == dbName ||
+            (f.name.startsWith('photos/') && !f.name.contains('..'));
+        if (!ok) continue;
+        final dest = File(p.join(docsPath, f.name));
+        await dest.parent.create(recursive: true);
+        await dest.writeAsBytes(f.content as List<int>);
+      }
+    } finally {
+      await _open();
+    }
+    await generateRent();
+  }
+}
