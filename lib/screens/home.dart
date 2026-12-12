@@ -108,7 +108,8 @@ class _DashboardTabState extends State<DashboardTab> {
     return ListTile(
       title: Text('${e['tenant_name']} · ${fmtMoney(left)}'),
       subtitle: Text('${e['house_name']} · ${e['floor_label']}\n'
-          '${monthNames[(e['month'] as int) - 1]} ${e['year']}'),
+          '${monthNames[(e['month'] as int) - 1]} ${e['year']}'
+          '${e['archived'] == 1 ? ' · archived tenant' : ''}'),
       isThreeLine: true,
       trailing: Text(st.text,
           style: TextStyle(color: st.color, fontWeight: FontWeight.w600)),
@@ -135,7 +136,7 @@ class _DashboardTabState extends State<DashboardTab> {
         Row(children: [
           _stat('Collected this month', '$pct%', Icons.pie_chart,
               color: Colors.green),
-          _stat('Overdue', '${d['overdue_count']}', Icons.warning_amber,
+          _stat('Tenants overdue','${d['overdue_count']}', Icons.warning_amber,
               color: Colors.red),
         ]),
         Padding(
@@ -193,7 +194,9 @@ class _TenantsTabState extends State<TenantsTab> {
     if (_filter == 'paid') {
       rows = rows.where((r) => r['cur_status'] == 'paid').toList();
     } else if (_filter == 'unpaid') {
-      rows = rows.where((r) => r['cur_status'] != 'paid').toList();
+      rows = rows
+          .where((r) => r['cur_status'] == 'unpaid' || r['cur_status'] == 'partial')
+          .toList();
     }
     if (mounted) {
       setState(() {

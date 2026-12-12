@@ -69,8 +69,70 @@ class _TenantFormScreenState extends State<TenantFormScreen> {
       'lease_end_date': _leaseEnd == null ? null : ymd(_leaseEnd!),
     };
     if (_t == null) v['floor_id'] = widget.floorId;
-    await AppDb.I.saveTenant(_t?['id'] as int?, v);
+
+    // Guard against typos such as 1500000 instead of 15000.
+    final rent = v['monthly_rent'] as int;
+    if (rent >= 500000) {
+      final ok = await confirm(
+          context,
+          'Is the rent really ${fmtMoney(rent)} a month?',
+          'That is a very large monthly rent. Please check for an extra zero.',
+          yes: 'Yes, it is correct');
+      if (!ok) return;
+    }
+
+    var mode = 'none';
+    DateTime? from;
+    final old = _t;
+    if (old != null) {
+      final oldRent = old['monthly_rent'] as int;
+      final rulesChanged = rent != oldRent ||
+          (v['escalation_months'] as int) != ((old['escalation_months'] as int?) ?? 0) ||
+          ((v['escalation_percent'] as double) -
+                      ((old['escalation_percent'] as num?) ?? 0).toDouble())
+                  .abs() >
+              0.0001;
+      if (rulesChanged) {
+        final choice = await _askRentMode(oldRent, rent);
+        if (choice == null) return; // cancelled
+        mode = choice;
+        if (choice == 'from') {
+          if (!mounted) return;
+          final now = today();
+          final d = await pickDate(context, now,
+              first: DateTime(2000), last: DateTime(now.year + 2, 12, 31));
+          if (d == null) return;
+          from = d;
+        }
+      }
+    }
+    await AppDb.I.saveTenant(_t?['id'] as int?, v, rentMode: mode, from: from);
     if (mounted) Navigator.pop(context, true);
+  }
+
+  /// Asks what a changed rent means, so old months are not left with a wrong
+  /// amount. Returns 'fix', 'from', or null if cancelled.
+  Future<String?> _askRentMode(int oldRent, int newRent) {
+    return showDialog<String>(
+      context: context,
+      builder: (dc) => AlertDialog(
+        title: const Text('You changed the rent'),
+        content: Text(
+            'Starting rent was ${fmtMoney(oldRent)}, now ${fmtMoney(newRent)}.\n\n'
+            'What happened?\n\n'
+            '• Mistake: the old amount was wrong. Every month is corrected, so your Income totals are fixed too.\n\n'
+            '• Real change: the rent went up or down from a month you choose. Earlier months keep the old rent.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dc), child: const Text('Cancel')),
+          OutlinedButton(
+              onPressed: () => Navigator.pop(dc, 'from'),
+              child: const Text('Real change…')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dc, 'fix'),
+              child: const Text('It was a mistake')),
+        ],
+      ),
+    );
   }
 
   String? _req(String? v) => (v == null || v.trim().isEmpty) ? 'Please fill this in' : null;

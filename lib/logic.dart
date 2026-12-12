@@ -60,6 +60,66 @@ int rentForMonth({
   return r;
 }
 
+/// A real change of rent from a given month (e.g. a renewal at a new rent).
+class RentChange {
+  final DateTime from; // first day of the month the new rent starts
+  final int rent;
+  const RentChange(this.from, this.rent);
+}
+
+/// THE one place that decides what rent is due for a month. It starts from the
+/// tenant's starting rent, switches to the latest [changes] entry on or before
+/// that month, and counts automatic increases from that switch date.
+int rentDueFor({
+  required int baseRent,
+  required DateTime start,
+  required List<RentChange> changes,
+  required int year,
+  required int month,
+  required int everyMonths,
+  required double percent,
+}) {
+  var rent = baseRent;
+  var s = start;
+  final first = DateTime(year, month, 1);
+  final sorted = [...changes]..sort((a, b) => a.from.compareTo(b.from));
+  for (final c in sorted) {
+    final cf = DateTime(c.from.year, c.from.month, 1);
+    if (!cf.isAfter(first)) {
+      rent = c.rent;
+      s = cf;
+    }
+  }
+  return rentForMonth(
+      baseRent: rent,
+      start: s,
+      year: year,
+      month: month,
+      everyMonths: everyMonths,
+      percent: percent);
+}
+
+/// One payment a tenant made towards a month's rent.
+class PaymentLite {
+  final DateTime date;
+  final int amount;
+  const PaymentLite(this.date, this.amount);
+}
+
+/// The date a month counts as paid: the date of the payment that brought the
+/// total up to the rent due. While still part paid it is the latest payment
+/// date. Null when nothing was paid.
+DateTime? paymentDateFor(int due, List<PaymentLite> payments) {
+  if (payments.isEmpty) return null;
+  final sorted = [...payments]..sort((a, b) => a.date.compareTo(b.date));
+  var sum = 0;
+  for (final p in sorted) {
+    sum += p.amount;
+    if (due > 0 && sum >= due) return p.date;
+  }
+  return sorted.last.date;
+}
+
 /// First day of the month when the next automatic increase applies.
 DateTime nextIncreaseMonth(DateTime start, DateTime now, int every) {
   final elapsed = (now.year - start.year) * 12 + (now.month - start.month);

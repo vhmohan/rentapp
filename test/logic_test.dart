@@ -50,6 +50,49 @@ void main() {
         15000);
   });
 
+  test('rent change from a month restarts the increase clock', () {
+    int r(int y, int m) => rentDueFor(
+        baseRent: 15000,
+        start: DateTime(2026, 1, 1),
+        changes: [RentChange(DateTime(2026, 7, 1), 20000)],
+        year: y,
+        month: m,
+        everyMonths: 11,
+        percent: 5);
+    expect(r(2026, 6), 15000); // before the change: untouched
+    expect(r(2026, 7), 20000);
+    expect(r(2027, 5), 20000); // 10 months after the change
+    expect(r(2027, 6), 21000); // 11 months after the change: +5%
+  });
+
+  test('no changes behaves like the plain rule', () {
+    expect(
+        rentDueFor(
+            baseRent: 15000,
+            start: DateTime(2026, 1, 1),
+            changes: const [],
+            year: 2026,
+            month: 12,
+            everyMonths: 11,
+            percent: 5),
+        15750);
+  });
+
+  test('payment date with several installments', () {
+    final ps = [
+      PaymentLite(DateTime(2026, 3, 10), 5000),
+      PaymentLite(DateTime(2026, 3, 2), 4000),
+      PaymentLite(DateTime(2026, 3, 20), 6000),
+    ];
+    // 4000 + 5000 + 6000 reaches 15000 on 20 Mar.
+    expect(paymentDateFor(15000, ps), DateTime(2026, 3, 20));
+    // Still part paid: latest payment date.
+    expect(paymentDateFor(20000, ps), DateTime(2026, 3, 20));
+    expect(paymentDateFor(15000, const []), isNull);
+    expect(statusFor(15000, 4000 + 5000), 'partial');
+    expect(statusFor(15000, 4000 + 5000 + 6000), 'paid');
+  });
+
   test('next increase month', () {
     expect(nextIncreaseMonth(DateTime(2026, 1, 1), DateTime(2026, 5, 10), 11),
         DateTime(2026, 12, 1));

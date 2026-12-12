@@ -35,7 +35,7 @@ class AppDb {
   Future<void> _open() async {
     _db = await openDatabase(
       p.join(docsPath, dbName),
-      version: 3,
+      version: 4,
       onConfigure: (d) async => d.execute('PRAGMA foreign_keys = ON'),
       onCreate: _create,
       onUpgrade: (d, from, to) async {
@@ -51,8 +51,36 @@ class AppDb {
           await d.execute(
               'INSERT INTO payment_proofs(entry_id, path) SELECT id, proof_path FROM rent_entries WHERE proof_path IS NOT NULL');
         }
+        if (from < 4) {
+          await d.execute('ALTER TABLE tenants ADD COLUMN resumed_on TEXT');
+          await d.execute(
+              'ALTER TABLE rent_entries ADD COLUMN due_overridden INTEGER NOT NULL DEFAULT 0');
+          await _createMoneyTables(d);
+          // Every month that already had money recorded becomes one payment.
+          await d.execute('''INSERT INTO payments(entry_id, amount, paid_on)
+            SELECT id, amount_received, COALESCE(payment_date, due_date)
+            FROM rent_entries WHERE amount_received > 0''');
+        }
       },
     );
+  }
+
+  /// Individual payments (a month can be paid in several instalments) and
+  /// real rent changes (e.g. a renewal at a new rent).
+  Future<void> _createMoneyTables(Database d) async {
+    await d.execute('''CREATE TABLE IF NOT EXISTS payments(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entry_id INTEGER NOT NULL REFERENCES rent_entries(id) ON DELETE CASCADE,
+      amount INTEGER NOT NULL,
+      paid_on TEXT NOT NULL,
+      method TEXT NOT NULL DEFAULT '',
+      reference TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '')''');
+    await d.execute('''CREATE TABLE IF NOT EXISTS rent_changes(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      effective_from TEXT NOT NULL,
+      rent INTEGER NOT NULL)''');
   }
 
   Future<void> _createProofs(Database d) async {
@@ -87,7 +115,8 @@ class AppDb {
       escalation_percent REAL NOT NULL DEFAULT 0,
       lease_end_date TEXT,
       is_archived INTEGER NOT NULL DEFAULT 0,
-      archived_on TEXT)''');
+      archived_on TEXT,
+      resumed_on TEXT)''');
     await d.execute('''CREATE TABLE id_documents(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -103,8 +132,10 @@ class AppDb {
       payment_date TEXT,
       proof_path TEXT,
       notes TEXT NOT NULL DEFAULT '',
+      due_overridden INTEGER NOT NULL DEFAULT 0,
       UNIQUE(tenant_id, year, month))''');
     await _createProofs(d);
+    await _createMoneyTables(d);
     await d.execute('''CREATE TABLE expenses(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       house_id INTEGER NOT NULL REFERENCES houses(id) ON DELETE CASCADE,
@@ -187,7 +218,7 @@ class AppDb {
   Future<List<Rec>> tenants({int? floorId, bool archived = false, String? q}) {
     final n = DateTime.now();
     final where = <String>['t.is_archived=?'];
-    final args = <Object?>[n.year, n.month, archived ? 1 : 0];
+    final args = <Object?>[n.year, n.month, n.year, n.month, archived ? 1 : 0];
     if (floorId != null) {
       where.add('t.floor_id=?');
       args.add(floorId);
@@ -200,7 +231,9 @@ class AppDb {
     return db.rawQuery('''
       SELECT t.*, f.label AS floor_label, h.name AS house_name, h.id AS house_id,
         (SELECT status FROM rent_entries r
-          WHERE r.tenant_id=t.id AND r.year=? AND r.month=?) AS cur_status
+          WHERE r.tenant_id=t.id AND r.year=? AND r.month=?) AS cur_status,
+        (SELECT amount_due FROM rent_entries r
+          WHERE r.tenant_id=t.id AND r.year=? AND r.month=?) AS cur_due
       FROM tenants t JOIN floors f ON f.id=t.floor_id JOIN houses h ON h.id=f.house_id
       WHERE ${where.join(' AND ')}
       ORDER BY t.name COLLATE NOCASE''', args);
@@ -214,39 +247,141 @@ class AppDb {
     return r.first;
   }
 
-  Future<int> saveTenant(int? id, Rec v) async {
+  /// Saves a tenant. When editing, [rentMode] says what a changed rent means:
+  ///  * 'none' - rent unchanged (only other details were edited);
+  ///  * 'fix'  - the old rent was a typo: every month is recalculated;
+  ///  * 'from' - the rent really changed starting [from]; earlier months keep
+  ///             the old rent and the new rent restarts the increase clock.
+  /// Payments already recorded are never lost; status is recalculated from them.
+  Future<int> saveTenant(int? id, Rec v,
+      {String rentMode = 'none', DateTime? from}) async {
     int tid;
     if (id == null) {
       tid = await db.insert('tenants', v);
     } else {
-      await db.update('tenants', v, where: 'id=?', whereArgs: [id]);
       tid = id;
-      // Rent or due day changed: update this month's and future months' rows
-      // that have no payment yet. Past and paid months are never touched.
-      final n = DateTime.now();
-      final rows = await db.query('rent_entries',
-          where: 'tenant_id=? AND amount_received=0 AND (year>? OR (year=? AND month>=?))',
-          whereArgs: [tid, n.year, n.year, n.month]);
-      for (final r in rows) {
-        await db.update(
-            'rent_entries',
-            {
-              'amount_due': rentForMonth(
-                  baseRent: v['monthly_rent'] as int,
-                  start: DateTime.parse(v['rent_start_date'] as String),
-                  year: r['year'] as int,
-                  month: r['month'] as int,
-                  everyMonths: (v['escalation_months'] as int?) ?? 0,
-                  percent: ((v['escalation_percent'] as num?) ?? 0).toDouble()),
-              'due_date': ymd(dueDateFor(
-                  r['year'] as int, r['month'] as int, v['due_day'] as int)),
-            },
-            where: 'id=?',
-            whereArgs: [r['id']]);
+      final old = await tenant(id);
+      final upd = Map<String, Object?>.from(v);
+      final rentChanged = (v['monthly_rent'] as int) != (old['monthly_rent'] as int);
+      if (rentMode == 'from' && from != null && rentChanged) {
+        final eff = ymd(DateTime(from.year, from.month, 1));
+        await db.delete('rent_changes',
+            where: 'tenant_id=? AND effective_from=?', whereArgs: [tid, eff]);
+        await db.insert('rent_changes',
+            {'tenant_id': tid, 'effective_from': eff, 'rent': v['monthly_rent']});
+        upd['monthly_rent'] = old['monthly_rent']; // starting rent stays as it was
+      }
+      await db.update('tenants', upd, where: 'id=?', whereArgs: [tid]);
+      if (rentMode == 'fix') {
+        await recalcDues(tid, fixPayments: true);
+      } else if (rentMode == 'from' && from != null) {
+        await recalcDues(tid, from: from);
+      }
+      if ((v['due_day'] as int) != (old['due_day'] as int)) {
+        // New "last day to pay": move it for this month onwards, except
+        // months already fully paid.
+        final n = DateTime.now();
+        final rows = await db.query('rent_entries',
+            where:
+                "tenant_id=? AND status!='paid' AND (year>? OR (year=? AND month>=?))",
+            whereArgs: [tid, n.year, n.year, n.month]);
+        for (final r in rows) {
+          await db.update(
+              'rent_entries',
+              {
+                'due_date': ymd(dueDateFor(
+                    r['year'] as int, r['month'] as int, v['due_day'] as int)),
+              },
+              where: 'id=?',
+              whereArgs: [r['id']]);
+        }
       }
     }
     await generateRent();
     return tid;
+  }
+
+  Future<List<RentChange>> rentChanges(int tenantId) async {
+    final rows = await db.query('rent_changes',
+        where: 'tenant_id=?', whereArgs: [tenantId], orderBy: 'effective_from');
+    return [
+      for (final r in rows)
+        RentChange(DateTime.parse(r['effective_from'] as String), r['rent'] as int)
+    ];
+  }
+
+  int _dueFromTenantRow(Rec t, List<RentChange> changes, int y, int m) =>
+      rentDueFor(
+          baseRent: t['monthly_rent'] as int,
+          start: DateTime.parse(t['rent_start_date'] as String),
+          changes: changes,
+          year: y,
+          month: m,
+          everyMonths: (t['escalation_months'] as int?) ?? 0,
+          percent: ((t['escalation_percent'] as num?) ?? 0).toDouble());
+
+  /// The rent that should be due for a month, per the tenant's current rules.
+  Future<int> rentFor(Rec tenant, int y, int m) async =>
+      _dueFromTenantRow(tenant, await rentChanges(tenant['id'] as int), y, m);
+
+  /// Brings every month's "rent due" in line with the tenant's current rent
+  /// rules (months from [from] on, or all months). Months whose amount was
+  /// edited by hand are left alone. Payments are never deleted; each month's
+  /// received total and status are recalculated from its payments.
+  /// With [fixPayments], a month paid in ONE go at the old (wrong) amount has
+  /// that payment corrected to the new amount.
+  Future<void> recalcDues(int tid, {DateTime? from, bool fixPayments = false}) async {
+    final t = (await db.query('tenants', where: 'id=?', whereArgs: [tid])).first;
+    final changes = await rentChanges(tid);
+    final rows =
+        await db.query('rent_entries', where: 'tenant_id=?', whereArgs: [tid]);
+    final fromFirst = from == null ? null : DateTime(from.year, from.month, 1);
+    for (final r in rows) {
+      final y = r['year'] as int, m = r['month'] as int;
+      final id = r['id'] as int;
+      if (fromFirst != null && DateTime(y, m, 1).isBefore(fromFirst)) continue;
+      if ((r['due_overridden'] as int) == 0) {
+        final oldDue = r['amount_due'] as int;
+        final newDue = _dueFromTenantRow(t, changes, y, m);
+        if (newDue != oldDue) {
+          await db.update('rent_entries', {'amount_due': newDue},
+              where: 'id=?', whereArgs: [id]);
+          if (fixPayments) {
+            final ps =
+                await db.query('payments', where: 'entry_id=?', whereArgs: [id]);
+            if (ps.length == 1 && (ps.first['amount'] as int) == oldDue) {
+              await db.update('payments', {'amount': newDue},
+                  where: 'id=?', whereArgs: [ps.first['id']]);
+            }
+          }
+        }
+      }
+      await _recompute(id);
+    }
+  }
+
+  /// The ONLY place that writes a month's received total, status and paid
+  /// date. They are always derived from that month's payments.
+  Future<void> _recompute(int entryId) async {
+    final e = (await db.query('rent_entries', where: 'id=?', whereArgs: [entryId]))
+        .first;
+    final ps =
+        await db.query('payments', where: 'entry_id=?', whereArgs: [entryId]);
+    final received = ps.fold<int>(0, (s, p) => s + (p['amount'] as int));
+    final due = e['amount_due'] as int;
+    final date = paymentDateFor(due, [
+      for (final p in ps)
+        PaymentLite(DateTime.parse(p['paid_on'] as String), p['amount'] as int)
+    ]);
+    await db.update(
+        'rent_entries',
+        {
+          'amount_received': received,
+          'status': statusFor(due, received),
+          'payment_date': date == null ? null : ymd(date),
+        },
+        where: 'id=?',
+        whereArgs: [entryId]);
   }
 
   Future<void> setArchived(int id, bool archived) async {
@@ -255,14 +390,16 @@ class AppDb {
           {'is_archived': 1, 'archived_on': ymd(today())},
           where: 'id=?', whereArgs: [id]);
     } else {
-      // Don't invent unpaid months for the time the tenant was archived.
+      // Don't invent unpaid months for the time the tenant was archived: rent
+      // rows resume from this month. The starting rent date (which the
+      // automatic increases count from) is left untouched.
       final n = today();
       await db.update(
           'tenants',
           {
             'is_archived': 0,
             'archived_on': null,
-            'rent_start_date': ymd(DateTime(n.year, n.month, 1)),
+            'resumed_on': ymd(DateTime(n.year, n.month, 1)),
           },
           where: 'id=?',
           whereArgs: [id]);
@@ -287,23 +424,31 @@ class AppDb {
   Future<void> generateRent() async {
     final ts = await db.query('tenants', where: 'is_archived=0');
     final now = today();
+    final allChanges = await db.query('rent_changes');
     final batch = db.batch();
     for (final t in ts) {
       final start = DateTime.parse(t['rent_start_date'] as String);
-      for (final ym in monthsBetween(start, now)) {
+      // Rows are created from the tracking start, or from the month the tenant
+      // was unarchived if that is later.
+      var firstRow = start;
+      final resumed = t['resumed_on'] as String?;
+      if (resumed != null) {
+        final r = DateTime.parse(resumed);
+        if (r.isAfter(firstRow)) firstRow = r;
+      }
+      final changes = [
+        for (final c in allChanges)
+          if (c['tenant_id'] == t['id'])
+            RentChange(DateTime.parse(c['effective_from'] as String), c['rent'] as int)
+      ];
+      for (final ym in monthsBetween(firstRow, now)) {
         batch.insert(
             'rent_entries',
             {
               'tenant_id': t['id'],
               'year': ym[0],
               'month': ym[1],
-              'amount_due': rentForMonth(
-                  baseRent: t['monthly_rent'] as int,
-                  start: start,
-                  year: ym[0],
-                  month: ym[1],
-                  everyMonths: (t['escalation_months'] as int?) ?? 0,
-                  percent: ((t['escalation_percent'] as num?) ?? 0).toDouble()),
+              'amount_due': _dueFromTenantRow(t, changes, ym[0], ym[1]),
               'due_date': ymd(dueDateFor(ym[0], ym[1], t['due_day'] as int)),
             },
             conflictAlgorithm: ConflictAlgorithm.ignore);
@@ -317,34 +462,62 @@ class AppDb {
     FROM rent_entries r JOIN tenants t ON t.id=r.tenant_id
     WHERE r.tenant_id=? ORDER BY r.year DESC, r.month DESC''', [tenantId]);
 
-  /// Sets the total received for a row. Payment date defaults to today the
-  /// first time money is recorded.
-  Future<void> setReceived(Rec entry, int amount, {String? paymentDate}) async {
-    final due = entry['amount_due'] as int;
-    final existing = entry['payment_date'] as String?;
-    await db.update(
-        'rent_entries',
-        {
-          'amount_received': amount,
-          'status': statusFor(due, amount),
-          'payment_date':
-              amount <= 0 ? null : (paymentDate ?? existing ?? ymd(today())),
-        },
-        where: 'id=?',
-        whereArgs: [entry['id']]);
-  }
-
+  /// Edits a month's notes or due date only. Money fields are NOT written
+  /// here: use the payment methods below.
   Future<void> updateEntry(int id, Rec v) =>
       db.update('rent_entries', v, where: 'id=?', whereArgs: [id]);
 
-  Future<void> setAmountDue(Rec e, int due) => db.update(
-      'rent_entries',
-      {
-        'amount_due': due,
-        'status': statusFor(due, e['amount_received'] as int),
-      },
-      where: 'id=?',
-      whereArgs: [e['id']]);
+  /// Sets this month's rent by hand. It is then protected from automatic
+  /// recalculation when the tenant's rent is edited later.
+  Future<void> setAmountDue(Rec e, int due) async {
+    await db.update('rent_entries', {'amount_due': due, 'due_overridden': 1},
+        where: 'id=?', whereArgs: [e['id']]);
+    await _recompute(e['id'] as int);
+  }
+
+  // ---------- payments (a month can be paid in many instalments) ----------
+  Future<Map<int, List<Rec>>> paymentsForTenant(int tenantId) async {
+    final rows = await db.rawQuery('''
+      SELECT p.* FROM payments p JOIN rent_entries r ON r.id=p.entry_id
+      WHERE r.tenant_id=? ORDER BY p.paid_on, p.id''', [tenantId]);
+    final out = <int, List<Rec>>{};
+    for (final r in rows) {
+      out.putIfAbsent(r['entry_id'] as int, () => []).add(r);
+    }
+    return out;
+  }
+
+  Future<void> addPayment(int entryId,
+      {required int amount,
+      required String paidOn,
+      String method = '',
+      String reference = '',
+      String note = ''}) async {
+    await db.insert('payments', {
+      'entry_id': entryId,
+      'amount': amount,
+      'paid_on': paidOn,
+      'method': method,
+      'reference': reference,
+      'note': note,
+    });
+    await _recompute(entryId);
+  }
+
+  Future<void> updatePayment(Rec p, Rec v) async {
+    await db.update('payments', v, where: 'id=?', whereArgs: [p['id']]);
+    await _recompute(p['entry_id'] as int);
+  }
+
+  Future<void> deletePayment(Rec p) async {
+    await db.delete('payments', where: 'id=?', whereArgs: [p['id']]);
+    await _recompute(p['entry_id'] as int);
+  }
+
+  Future<void> clearPayments(int entryId) async {
+    await db.delete('payments', where: 'entry_id=?', whereArgs: [entryId]);
+    await _recompute(entryId);
+  }
 
   /// Adds a rent row for a month that has none yet (e.g. a month before the
   /// tracking start date). Returns false if that month already exists.
@@ -452,25 +625,28 @@ class AppDb {
       SELECT COALESCE(SUM(r.amount_due),0) AS due,
              COALESCE(SUM(r.amount_received),0) AS collected
       FROM rent_entries r JOIN tenants t ON t.id=r.tenant_id
-      WHERE t.is_archived=0 AND r.year=? AND r.month=?''', [n.year, n.month]))
+      WHERE r.year=? AND r.month=?''', [n.year, n.month]))
         .first;
+    // Same rule as the Income tab: every tenant's rent rows count, archived
+    // or not, so the two screens always agree.
     final overdue = await overdueEntries();
+    final overdueTenants = {for (final e in overdue) e['tid']}.length;
     return {
       'houses': houses,
       'tenants': tenants,
       'due': m['due'],
       'collected': m['collected'],
-      'overdue_count': overdue.length,
+      'overdue_count': overdueTenants,
       'today': t,
     };
   }
 
   Future<List<Rec>> overdueEntries() => db.rawQuery('''
     SELECT r.*, t.name AS tenant_name, t.id AS tid, f.label AS floor_label,
-           h.name AS house_name
+           h.name AS house_name, t.is_archived AS archived
     FROM rent_entries r JOIN tenants t ON t.id=r.tenant_id
       JOIN floors f ON f.id=t.floor_id JOIN houses h ON h.id=f.house_id
-    WHERE t.is_archived=0 AND r.amount_received < r.amount_due AND r.due_date < ?
+    WHERE r.amount_received < r.amount_due AND r.due_date < ?
     ORDER BY r.due_date''', [ymd(today())]);
 
   Future<List<Rec>> dueSoon(int days) {
