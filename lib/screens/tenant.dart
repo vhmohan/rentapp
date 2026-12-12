@@ -50,6 +50,7 @@ class TenantScreen extends StatefulWidget {
 class _TenantScreenState extends State<TenantScreen> {
   Rec? _t;
   List<Rec> _ledger = [], _docs = [];
+  Map<int, List<Rec>> _proofs = {}; // payment screenshots, by rent row id
 
   @override
   void initState() {
@@ -61,11 +62,13 @@ class _TenantScreenState extends State<TenantScreen> {
     final t = await AppDb.I.tenant(widget.tenantId);
     final l = await AppDb.I.ledger(widget.tenantId);
     final d = await AppDb.I.idDocs(widget.tenantId);
+    final pr = await AppDb.I.proofsForTenant(widget.tenantId);
     if (mounted) {
       setState(() {
         _t = t;
         _ledger = l;
         _docs = d;
+        _proofs = pr;
       });
     }
   }
@@ -105,9 +108,33 @@ class _TenantScreenState extends State<TenantScreen> {
           initial: 'Aadhaar', required: true),
     ]);
     if (v == null || !mounted) return;
-    final path = await pickPhoto(context, 'ids');
-    if (path == null) return;
-    await AppDb.I.addIdDoc(widget.tenantId, v['label']!, path);
+    final paths = await pickPhotos(context, 'ids');
+    if (paths.isEmpty) return;
+    for (var i = 0; i < paths.length; i++) {
+      // Several photos of one document (front, back...) get numbered names.
+      final label = paths.length == 1 ? v['label']! : '${v['label']} ${i + 1}';
+      await AppDb.I.addIdDoc(widget.tenantId, label, paths[i]);
+    }
+    _load();
+  }
+
+  Future<void> _addEarlierMonth(Rec t) async {
+    final first = _ledger.isEmpty
+        ? today()
+        : DateTime(_ledger.last['year'] as int, _ledger.last['month'] as int, 1);
+    final now = today();
+    final d = await pickDate(
+        context, DateTime(first.year, first.month - 1, 1),
+        first: DateTime(2000), last: DateTime(now.year, now.month + 1, 0));
+    if (d == null) return;
+    final added = await AppDb.I
+        .addRentMonth(t, d.year, d.month, rentInMonth(t, d.year, d.month));
+    if (!mounted) return;
+    toast(
+        context,
+        added
+            ? 'Added ${monthNames[d.month - 1]} ${d.year}. Now mark it received.'
+            : 'That month is already in the list.');
     _load();
   }
 
@@ -160,7 +187,7 @@ class _TenantScreenState extends State<TenantScreen> {
       final left = (e['amount_due'] as int) - (e['amount_received'] as int);
       return s + (left > 0 ? left : 0);
     });
-    return ListView(padding: const EdgeInsets.all(12), children: [
+    return ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 40), children: [
       if (_archived)
         Card(
           color: Colors.grey.shade300,
@@ -185,12 +212,18 @@ class _TenantScreenState extends State<TenantScreen> {
           ]),
         ),
       ),
+      const SizedBox(height: 14),
+      OutlinedButton.icon(
+          onPressed: () => _addEarlierMonth(t),
+          icon: const Icon(Icons.history),
+          label: const Text('Add an earlier month')),
       if (_ledger.isEmpty) emptyState('No rent rows yet.'),
       for (var i = 0; i < _ledger.length; i++)
         RentCard(
           key: ValueKey(_ledger[i]['id']),
           entry: _ledger[i],
           onChanged: _load,
+          proofs: _proofs[_ledger[i]['id']] ?? const <Rec>[],
           // The list is newest first, so the next item is the previous month.
           increasedFrom: i + 1 < _ledger.length &&
                   (_ledger[i + 1]['amount_due'] as int) <
@@ -202,19 +235,19 @@ class _TenantScreenState extends State<TenantScreen> {
   }
 
   Widget _idTab() {
-    return ListView(padding: const EdgeInsets.all(12), children: [
+    return ListView(padding: const EdgeInsets.fromLTRB(16, 16, 16, 40), children: [
       FilledButton.icon(
           onPressed: _addId,
           icon: const Icon(Icons.add_a_photo),
-          label: const Text('Add ID photo')),
-      const SizedBox(height: 8),
+          label: const Text('Add ID photos (you can pick many)')),
+      const SizedBox(height: 16),
       if (_docs.isEmpty) emptyState('No ID documents saved.\nPhotos stay only on this phone.'),
       GridView.count(
         crossAxisCount: 2,
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
-        mainAxisSpacing: 8,
-        crossAxisSpacing: 8,
+        mainAxisSpacing: 14,
+        crossAxisSpacing: 14,
         children: [
           for (final d in _docs)
             Card(
@@ -289,11 +322,13 @@ class RentCard extends StatelessWidget {
   final Rec entry;
   final VoidCallback onChanged;
   final int? increasedFrom;
+  final List<Rec> proofs; // payment screenshots for this month
   const RentCard(
       {super.key,
       required this.entry,
       required this.onChanged,
-      this.increasedFrom});
+      this.increasedFrom,
+      this.proofs = const <Rec>[]});
 
   int get _due => entry['amount_due'] as int;
   int get _rec => entry['amount_received'] as int;
@@ -339,13 +374,64 @@ class RentCard extends StatelessWidget {
     onChanged();
   }
 
-  Future<void> _proof(BuildContext c) async {
-    final path = await pickPhoto(c, 'proofs');
-    if (path == null) return;
-    await AppDb.I.deletePhoto(entry['proof_path'] as String?);
-    await AppDb.I.updateEntry(entry['id'] as int, {'proof_path': path});
+  Future<void> _addProofs(BuildContext c) async {
+    final paths = await pickPhotos(c, 'proofs');
+    for (final p in paths) {
+      await AppDb.I.addProof(entry['id'] as int, p);
+    }
+    if (paths.isNotEmpty) onChanged();
+  }
+
+  Future<void> _removeProof(BuildContext c, Rec p) async {
+    final ok = await confirm(c, 'Delete this screenshot?',
+        'It will be removed from this phone.',
+        yes: 'Delete');
+    if (!ok) return;
+    await AppDb.I.deleteProof(p);
     onChanged();
   }
+
+  /// Marks the month as fully paid on a date you choose (for past months).
+  Future<void> _receivedOn(BuildContext c) async {
+    final d = await pickDate(c, today(), last: today());
+    if (d == null) return;
+    await AppDb.I.setReceived(entry, _due, paymentDate: ymd(d));
+    onChanged();
+  }
+
+  Future<void> _changeAmount(BuildContext c) async {
+    final v = await askFields(c, 'Rent amount for this month', [
+      Field('amt', 'Amount due (₹)', initial: '$_due', required: true, number: true),
+    ]);
+    if (v == null) return;
+    await AppDb.I.setAmountDue(entry, parseInt(v['amt']!)!);
+    onChanged();
+  }
+
+  Widget _thumb(BuildContext c, Rec p) => SizedBox(
+        width: 76,
+        height: 76,
+        child: Stack(children: [
+          Positioned.fill(
+            child: InkWell(
+              onTap: () =>
+                  viewPhoto(c, p['path'] as String, title: 'Payment screenshot'),
+              child: photoThumb(p['path'] as String, size: 76),
+            ),
+          ),
+          Positioned(
+            right: 3,
+            top: 3,
+            child: GestureDetector(
+              onTap: () => _removeProof(c, p),
+              child: const CircleAvatar(
+                  radius: 13,
+                  backgroundColor: Colors.black87,
+                  child: Icon(Icons.close, size: 16, color: Colors.white)),
+            ),
+          ),
+        ]),
+      );
 
   Future<void> _note(BuildContext c) async {
     final v = await askFields(c, 'Note', [
@@ -359,7 +445,6 @@ class RentCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final st = rentState(entry);
-    final proof = entry['proof_path'] as String?;
     final notes = entry['notes'] as String;
     final dueDate = parseYmd(entry['due_date'] as String);
     final ref = _status == 'paid' && entry['payment_date'] != null
@@ -374,9 +459,9 @@ class RentCard extends StatelessWidget {
             dueDate: dueDate,
             refDate: ref);
     return Card(
-      margin: const EdgeInsets.only(top: 10),
+      margin: const EdgeInsets.only(top: 16),
       child: Padding(
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.all(18),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
             Expanded(
@@ -407,13 +492,17 @@ class RentCard extends StatelessWidget {
             Text('Late fee to charge: ${fmtMoney(fee)}',
                 style: TextStyle(color: Colors.red.shade700)),
           if (notes.isNotEmpty) Text('Note: $notes'),
-          const SizedBox(height: 10),
-          Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          const SizedBox(height: 14),
+          Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.center, children: [
             if (_status != 'paid')
               FilledButton.icon(
                   onPressed: () => _received(context),
                   icon: const Icon(Icons.check_circle),
                   label: const Text('Received')),
+            if (_status != 'paid')
+              OutlinedButton(
+                  onPressed: () => _receivedOn(context),
+                  child: const Text('Received on a date')),
             if (_status != 'paid')
               OutlinedButton(
                   onPressed: () => _partial(context), child: const Text('Part payment')),
@@ -425,19 +514,23 @@ class RentCard extends StatelessWidget {
               OutlinedButton(
                   onPressed: () => _undo(context), child: const Text('Not received')),
             OutlinedButton.icon(
-                onPressed: () => _proof(context),
+                onPressed: () => _addProofs(context),
                 icon: const Icon(Icons.add_a_photo),
-                label: Text(proof == null ? 'Add screenshot' : 'Replace screenshot')),
+                label: Text(proofs.isEmpty ? 'Add screenshots' : 'Add more screenshots')),
             OutlinedButton.icon(
                 onPressed: () => _note(context),
                 icon: const Icon(Icons.edit_note),
                 label: const Text('Note')),
-            if (proof != null)
-              InkWell(
-                onTap: () => viewPhoto(context, proof, title: 'Payment screenshot'),
-                child: photoThumb(proof, size: 56),
-              ),
+            OutlinedButton(
+                onPressed: () => _changeAmount(context),
+                child: const Text('Change amount')),
           ]),
+          if (proofs.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Wrap(spacing: 10, runSpacing: 10, children: [
+              for (final p in proofs) _thumb(context, p),
+            ]),
+          ],
         ]),
       ),
     );

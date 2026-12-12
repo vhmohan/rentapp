@@ -35,7 +35,7 @@ class AppDb {
   Future<void> _open() async {
     _db = await openDatabase(
       p.join(docsPath, dbName),
-      version: 2,
+      version: 3,
       onConfigure: (d) async => d.execute('PRAGMA foreign_keys = ON'),
       onCreate: _create,
       onUpgrade: (d, from, to) async {
@@ -45,8 +45,21 @@ class AppDb {
           await d.execute(
               'ALTER TABLE tenants ADD COLUMN escalation_percent REAL NOT NULL DEFAULT 0');
         }
+        if (from < 3) {
+          // Several payment screenshots per month; keep the old single one.
+          await _createProofs(d);
+          await d.execute(
+              'INSERT INTO payment_proofs(entry_id, path) SELECT id, proof_path FROM rent_entries WHERE proof_path IS NOT NULL');
+        }
       },
     );
+  }
+
+  Future<void> _createProofs(Database d) async {
+    await d.execute('''CREATE TABLE IF NOT EXISTS payment_proofs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entry_id INTEGER NOT NULL REFERENCES rent_entries(id) ON DELETE CASCADE,
+      path TEXT NOT NULL)''');
   }
 
   Future<void> _create(Database d, int v) async {
@@ -91,6 +104,7 @@ class AppDb {
       proof_path TEXT,
       notes TEXT NOT NULL DEFAULT '',
       UNIQUE(tenant_id, year, month))''');
+    await _createProofs(d);
     await d.execute('''CREATE TABLE expenses(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       house_id INTEGER NOT NULL REFERENCES houses(id) ON DELETE CASCADE,
@@ -259,11 +273,12 @@ class AppDb {
   Future<void> deleteTenant(int id) async {
     final docs = await db.query('id_documents',
         columns: ['file_path'], where: 'tenant_id=?', whereArgs: [id]);
-    final proofs = await db.query('rent_entries',
-        columns: ['proof_path'], where: 'tenant_id=?', whereArgs: [id]);
+    final proofs = await db.rawQuery(
+        'SELECT p.path FROM payment_proofs p JOIN rent_entries r ON r.id=p.entry_id WHERE r.tenant_id=?',
+        [id]);
     await db.delete('tenants', where: 'id=?', whereArgs: [id]);
     await _deleteFiles(docs.map((e) => e['file_path']));
-    await _deleteFiles(proofs.map((e) => e['proof_path']));
+    await _deleteFiles(proofs.map((e) => e['path']));
   }
 
   // ---------- rent rows ----------
@@ -321,6 +336,53 @@ class AppDb {
 
   Future<void> updateEntry(int id, Rec v) =>
       db.update('rent_entries', v, where: 'id=?', whereArgs: [id]);
+
+  Future<void> setAmountDue(Rec e, int due) => db.update(
+      'rent_entries',
+      {
+        'amount_due': due,
+        'status': statusFor(due, e['amount_received'] as int),
+      },
+      where: 'id=?',
+      whereArgs: [e['id']]);
+
+  /// Adds a rent row for a month that has none yet (e.g. a month before the
+  /// tracking start date). Returns false if that month already exists.
+  Future<bool> addRentMonth(Rec tenant, int year, int month, int amountDue) async {
+    final tid = tenant['id'] as int;
+    final have = await db.query('rent_entries',
+        where: 'tenant_id=? AND year=? AND month=?',
+        whereArgs: [tid, year, month]);
+    if (have.isNotEmpty) return false;
+    await db.insert('rent_entries', {
+      'tenant_id': tid,
+      'year': year,
+      'month': month,
+      'amount_due': amountDue,
+      'due_date': ymd(dueDateFor(year, month, tenant['due_day'] as int)),
+    });
+    return true;
+  }
+
+  // ---------- payment screenshots (several per month) ----------
+  Future<Map<int, List<Rec>>> proofsForTenant(int tenantId) async {
+    final rows = await db.rawQuery('''
+      SELECT p.* FROM payment_proofs p JOIN rent_entries r ON r.id=p.entry_id
+      WHERE r.tenant_id=? ORDER BY p.id''', [tenantId]);
+    final out = <int, List<Rec>>{};
+    for (final r in rows) {
+      out.putIfAbsent(r['entry_id'] as int, () => []).add(r);
+    }
+    return out;
+  }
+
+  Future<void> addProof(int entryId, String path) =>
+      db.insert('payment_proofs', {'entry_id': entryId, 'path': path});
+
+  Future<void> deleteProof(Rec p) async {
+    await db.delete('payment_proofs', where: 'id=?', whereArgs: [p['id']]);
+    await deletePhoto(p['path'] as String?);
+  }
 
   // ---------- ID documents ----------
   Future<List<Rec>> idDocs(int tenantId) => db.query('id_documents',

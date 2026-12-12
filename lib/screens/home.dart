@@ -88,8 +88,9 @@ class _DashboardTabState extends State<DashboardTab> {
   Widget _stat(String label, String value, IconData icon, {Color? color}) =>
       Expanded(
         child: Card(
+          margin: const EdgeInsets.all(6),
           child: Padding(
-            padding: const EdgeInsets.all(14),
+            padding: const EdgeInsets.all(18),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Icon(icon, color: color),
               const SizedBox(height: 8),
@@ -126,7 +127,7 @@ class _DashboardTabState extends State<DashboardTab> {
     final pct = due == 0 ? 0 : (col * 100 / due).round();
     return RefreshIndicator(
       onRefresh: _load,
-      child: ListView(padding: const EdgeInsets.fromLTRB(12, 12, 12, 110), children: [
+      child: ListView(padding: const EdgeInsets.fromLTRB(16, 16, 16, 120), children: [
         Row(children: [
           _stat('Houses', '${d['houses']}', Icons.home_work),
           _stat('Tenants', '${d['tenants']}', Icons.people),

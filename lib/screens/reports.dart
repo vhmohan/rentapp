@@ -99,7 +99,7 @@ class _ReportsTabState extends State<ReportsTab> {
     }
     final totalExp = _exp.values.fold<int>(0, (s, v) => s + v);
     final now = DateTime.now().year;
-    return ListView(padding: const EdgeInsets.fromLTRB(12, 12, 12, 110), children: [
+    return ListView(padding: const EdgeInsets.fromLTRB(16, 16, 16, 120), children: [
       Row(children: [
         Expanded(
           child: DropdownButtonFormField<int?>(

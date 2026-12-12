@@ -146,6 +146,48 @@ Future<String?> pickPhoto(BuildContext c, String subfolder) async {
   return rel;
 }
 
+/// Like [pickPhoto] but the gallery lets you select SEVERAL photos at once.
+/// Returns the relative paths of all saved copies (empty if cancelled).
+Future<List<String>> pickPhotos(BuildContext c, String subfolder) async {
+  final src = await showModalBottomSheet<ImageSource>(
+    context: c,
+    builder: (_) => SafeArea(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          leading: const Icon(Icons.photo_camera),
+          title: const Text('Take a photo'),
+          onTap: () => Navigator.pop(c, ImageSource.camera),
+        ),
+        ListTile(
+          leading: const Icon(Icons.photo_library),
+          title: const Text('Choose from gallery (select many)'),
+          onTap: () => Navigator.pop(c, ImageSource.gallery),
+        ),
+      ]),
+    ),
+  );
+  if (src == null) return [];
+  final picker = ImagePicker();
+  final List<XFile> files;
+  if (src == ImageSource.camera) {
+    final x = await picker.pickImage(
+        source: src, imageQuality: 85, maxWidth: 2000);
+    files = x == null ? <XFile>[] : [x];
+  } else {
+    files = await picker.pickMultiImage(imageQuality: 85, maxWidth: 2000);
+  }
+  final stamp = DateTime.now().microsecondsSinceEpoch;
+  final out = <String>[];
+  for (var i = 0; i < files.length; i++) {
+    final rel = 'photos/$subfolder/${stamp}_$i.jpg';
+    final dest = File(p.join(AppDb.I.docsPath, rel));
+    await dest.parent.create(recursive: true);
+    await File(files[i].path).copy(dest.path);
+    out.add(rel);
+  }
+  return out;
+}
+
 Widget photoThumb(String rel, {double size = 64}) => ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: Image.file(AppDb.I.fileOf(rel),

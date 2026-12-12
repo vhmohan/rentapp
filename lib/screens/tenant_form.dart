@@ -98,7 +98,7 @@ class _TenantFormScreenState extends State<TenantFormScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final gap = const SizedBox(height: 12);
+    final gap = const SizedBox(height: 18);
     return Scaffold(
       appBar: AppBar(title: Text(_t == null ? 'Add tenant' : 'Edit tenant')),
       body: Form(
@@ -122,7 +122,7 @@ class _TenantFormScreenState extends State<TenantFormScreen> {
           }),
           _dateTile('Start tracking rent from', _rentStart, (d) => _rentStart = d!),
           const Text(
-              'Rent rows are created from this date. Choose a later date if you do not want old months.',
+              'Rent rows are created from this date. Pick an EARLIER date to add past months, then open the tenant\'s Rent tab and mark each month received ("Received on a date" for old payments). Pick a later date to skip old months.',
               style: TextStyle(color: Colors.grey)),
           gap,
           TextFormField(

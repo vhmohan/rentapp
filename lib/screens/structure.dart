@@ -67,7 +67,7 @@ class _HousesTabState extends State<HousesTab> {
                   itemBuilder: (_, i) {
                     final h = rows[i];
                     return Card(
-                      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                       child: ListTile(
                         leading: const Icon(Icons.home, size: 32),
                         title: Text(h['name'] as String,
@@ -177,7 +177,7 @@ class _FloorsScreenState extends State<FloorsScreen> {
                     final f = rows[i];
                     final names = f['tenant_names'] as String?;
                     return Card(
-                      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                       child: ListTile(
                         leading: const Icon(Icons.layers, size: 30),
                         title: Text(f['label'] as String,
@@ -250,7 +250,7 @@ class _FloorScreenState extends State<FloorScreen> {
             _ => ('', Colors.grey),
           };
     return Card(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
       child: ListTile(
         leading: CircleAvatar(child: Text((t['name'] as String)[0].toUpperCase())),
         title: Text(t['name'] as String,

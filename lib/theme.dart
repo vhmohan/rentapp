@@ -61,7 +61,7 @@ ThemeData buildTheme() {
     cardTheme: CardThemeData(
       color: Colors.white,
       elevation: 0,
-      margin: const EdgeInsets.only(top: 10),
+      margin: const EdgeInsets.symmetric(vertical: 8),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
     ),
     dividerTheme: const DividerThemeData(
@@ -109,8 +109,8 @@ ThemeData buildTheme() {
       backgroundColor: Colors.white,
     ),
     listTileTheme: const ListTileThemeData(
-      minVerticalPadding: 12,
-      minTileHeight: 56,
+      minVerticalPadding: 14,
+      minTileHeight: 64,
     ),
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: Colors.transparent,
