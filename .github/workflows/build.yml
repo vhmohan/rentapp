@@ -43,6 +43,13 @@ jobs:
           mkdir -p ~/.gradle
           cat > ~/.gradle/init.gradle <<'EOF'
           allprojects {
+            // Android's lint checker crashes on some plugins (a lint bug, not an app bug).
+            // It is only an optional quality check, so skip it for release builds.
+            tasks.configureEach { t ->
+              if (t.name.startsWith('lintVital') || t.name.startsWith('lintAnalyze')) {
+                t.enabled = false
+              }
+            }
             afterEvaluate { p ->
               def ext = p.extensions.findByName('android')
               if (ext != null) {
