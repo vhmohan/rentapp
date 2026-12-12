@@ -36,6 +36,25 @@ jobs:
 
       - run: flutter pub get
       - run: flutter test
+      # Some plugins are compiled against an older Android version than the
+      # libraries they depend on need. Force every module to compile against 36+.
+      - name: Force compileSdk 36 for all plugins
+        run: |
+          mkdir -p ~/.gradle
+          cat > ~/.gradle/init.gradle <<'EOF'
+          allprojects {
+            afterEvaluate { p ->
+              def ext = p.extensions.findByName('android')
+              if (ext != null) {
+                def cur = ext.hasProperty('compileSdk') ? ext.compileSdk : null
+                if (cur == null || cur < 36) {
+                  ext.compileSdkVersion(36)
+                }
+              }
+            }
+          }
+          EOF
+
       - run: flutter build apk --release
 
       - uses: actions/upload-artifact@v4
