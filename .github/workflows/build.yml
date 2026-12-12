@@ -48,7 +48,7 @@ jobs:
               if (ext != null) {
                 def cur = ext.hasProperty('compileSdk') ? ext.compileSdk : null
                 if (cur == null || cur < 36) {
-                  ext.compileSdkVersion(36)
+                  ext.compileSdk = 36
                 }
               }
             }
@@ -103,6 +103,7 @@ jobs:
 
   release:
     needs: [android, ios]
+    if: ${{ !cancelled() }} # still publish the iPhone file even if Android fails
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
